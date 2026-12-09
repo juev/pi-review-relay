@@ -1,0 +1,33 @@
+{
+  "name": "pi-review-relay",
+  "version": "0.1.0",
+  "description": "Plan-first review relay for Pi: read-only planner, ID-only orchestrator, scoped workers, bounded fixes and an independent reviewer gate.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.js"
+    ]
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md",
+    "ATTRIBUTION.md",
+    ".pi/review-relay.example.json"
+  ],
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "review",
+    "relay",
+    "orchestration"
+  ]
+}

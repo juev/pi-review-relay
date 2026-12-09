@@ -1,0 +1,15 @@
+{
+  "roles": {
+    "planner": { "provider": "mock", "model": "mock-planner" },
+    "orchestrator": { "provider": "mock", "model": "mock-orchestrator" },
+    "worker": { "provider": "mock", "model": "mock-worker" },
+    "reviewer": { "provider": "mock", "model": "mock-reviewer" }
+  },
+  "checks": [
+    { "name": "unit", "command": "npm test" }
+  ],
+  "maxFixRounds": 3,
+  "maxDiffBytes": 120000,
+  "maxSteps": 12,
+  "sessionTimeoutMs": 1800000
+}
