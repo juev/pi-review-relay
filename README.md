@@ -1,23 +1,24 @@
 # pi-review-relay
 
 A plan-first review relay for [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent`
-**1.9.x**). A read-only planner drafts a step plan, you approve the exact plan by
-its visible **plan ID**, and the relay runs one scoped worker step at a time
-behind an independent reviewer and operator-configured checks.
+**1.9.x**). The parent model plans read-only inside Plan mode. A plan starts a run
+only after the operator selects **Execute** in Pi's own confirmation dialog; the
+relay then works in isolated workspace snapshots behind an independent reviewer
+and operator-configured checks, and writes back only an approved candidate.
 
 ```
-/relay-plan add a --json flag to the CLI
-   ↳ read-only planner drafts a plan; nothing is executed
-relay: plan 4f2a9c1d8e70 ready
-Run /relay-run 4f2a9c1d8e70 to approve this exact plan.
-/relay-run 4f2a9c1d8e70
-   ↳ approve that plan and start
+/plan-relay add a --json flag to the CLI
+   ↳ parent model plans read-only; nothing runs
+relay: plan 4f2a9c1d8e70 ready on baseline tree b31c0e77a411 — nothing has run.
+   ↳ Pi shows: Execute / Continue / Cancel
+Execute plan with the review relay
+   ↳ verify the entry snapshot, run the approved steps, review, check, apply
 ```
 
 This is the Pi port of the host-neutral core used by
 [opencode-review-relay](https://git.evsyukov.org/juev/opencode-review-relay).
-The relay core, Git fingerprinting, checks and prompt text are shared snapshots;
-only the Pi adapter and command glue are host-specific. See
+The relay core, plan/brief/review protocols and checks are shared snapshots; the
+Pi adapter, Plan UX and workspace handoff are host-specific. See
 [ATTRIBUTION.md](./ATTRIBUTION.md).
 
 ## Install (source only)
@@ -46,13 +47,13 @@ runtime dependency of this package.
 
 ## Configuration
 
-Create `.pi/review-relay.json` at the repository root. Pi must trust the project
-first; the plugin refuses to read the file for an untrusted project.
+Create `.pi/review-relay.json` at the workspace root (the Git top level, or the
+current directory when it is not a repository). Pi must trust the project first;
+the plugin refuses to read the file for an untrusted project.
 
 ```json
 {
   "roles": {
-    "planner":      { "provider": "mock", "model": "mock-planner" },
     "orchestrator": { "provider": "mock", "model": "mock-orchestrator" },
     "worker":       { "provider": "mock", "model": "mock-worker" },
     "reviewer":     { "provider": "mock", "model": "mock-reviewer" }
@@ -63,143 +64,173 @@ first; the plugin refuses to read the file for an untrusted project.
   "maxFixRounds": 3,
   "maxDiffBytes": 120000,
   "maxSteps": 12,
+  "maxParallel": 2,
   "sessionTimeoutMs": 1800000
 }
 ```
 
-Every role is configured independently. **The exact host model is looked up by
-`provider` + `model` in the parent's `modelRegistry`; there is no fallback.** The
-returned model metadata (`provider`, `id`, `api`, `contextWindow`, `maxTokens`)
-is verified before a child session starts.
+Every configured role is looked up by `provider` + `model` in the parent's
+`modelRegistry`; there is no fallback. The returned model metadata (`provider`,
+`id`, `api`, `contextWindow`, `maxTokens`) is verified before a child session
+starts. Child sessions authenticate through the same agent directory
+(`models.json` / `auth.json`) as the host, using the public `ModelRuntime`
+factory.
 
 `fixer` is optional and defaults to the worker's provider/model. A fix still runs
 in its own fresh fixer session with only the selected blockers. Roles may share a
-model; independence comes from a separate role and a fresh session, not from a
-different model.
+model; independence comes from a separate role and a fresh session.
 
 `checks` is required and non-empty. Approval requires at least one operator check
 to run and pass. Checks execute out of band in the plugin (never inside a child
-model session) with the plugin process's permissions. Keep local checks lightweight; put heavy
-verification on your CI runners.
+model session) with the plugin process's permissions, in the final combined
+stage. Keep local checks lightweight; put heavy verification on your CI runners.
 
-The relay needs a clean working tree at `HEAD`. Put `review-relay.json` under
-`.gitignore` (recommended for a local file) or commit it; an untracked config file
-otherwise makes every `/relay-plan` refuse to start.
+The config file may be committed or left untracked. An untracked config is
+invisible to the snapshot, so it does not change the baseline.
+
+## Plan mode
+
+The plugin registers no `/relay-plan` or `/relay-run` commands. Planning and
+approval use Pi's normal Plan UX:
+
+- `/plan-relay` toggles Plan mode; `ctrl+alt+r` is the shortcut; `--plan` starts
+  a session in Plan mode. The status key is `review-relay-plan`.
+- Entering Plan mode captures the workspace snapshot **first**, then the
+  original project/global `AGENTS.md` context. Nothing is snapshotted after a
+  plan has been drafted, and a plan produced before the entry timestamp is never
+  offered.
+- The parent model plans with read-only tools (`read`, `grep`, `find`, `ls`).
+  Its final visible assistant text must end with exactly one complete
+  ` ```relay-plan ` block.
+- When a valid plan settles, the plugin shows Pi's selector with exactly
+  **Execute plan with the review relay**, **Continue planning** and **Cancel and
+  leave Plan mode**. Prose, a mode toggle, or a hidden plan block never approves.
+  Only the final assistant message can be the live plan: a later user turn
+  supersedes an earlier plan, so a queued withdrawal/acknowledgement never
+  revives it.
+- **Continue** keeps Plan mode and the entry snapshot. **Cancel** discards the
+  snapshot, restores the original tools and writes nothing.
+- **Execute** is single-use and re-reads the **persisted session branch** first:
+  the offered plan is bound to its persisted entry id and content, not merely an
+  equal-looking `agent_end` message. A newer plan, a missing entry, a different
+  entry identity with identical text or a changed block invalidates the
+  selector; there is no fallback to the transient event. It then compares the
+  live directory with the entry snapshot. A changed source exits Plan mode with
+  nothing run, so the next entry takes a fresh baseline.
+- Abort dismisses the open selector through the live turn signal and revokes a
+  late Execute: no run starts. Commands (`/plan-relay on|off`, the shortcut),
+  typed prompts and operator `!`/`!!` shell are locked while an approval or run
+  is active. Prompts are also held while an entry snapshot is still being
+  captured, approval waits for a pending entry, and a queued off/toggle is
+  re-checked when it executes so it cannot restore write tools or dispose the
+  snapshot behind an active selector.
+
+Plan mode restores across `/reload` and resume of the same session through a
+custom `review-relay.plan.v1` entry; the entry does not enter model context.
 
 ## What a run guarantees
 
-- `/relay-plan` only reads. The planner gets `read`, `grep`, `find`, `ls`.
-- The approved plan is bound to a **plan ID and full SHA-256** over canonical
-  plan bytes. `/relay-run` requires that exact visible plan ID and re-verifies
-  the stored bytes and hash.
-- The candidate is bound to Git tree SHAs. A run starts only when the working
-  tree is clean and identical to the recorded baseline.
-- Steps run **sequentially** in one working tree. Each role call creates a fresh
-  `createAgentSession()` with `SessionManager.inMemory()`; no parent history or
-  previous role transcript is included.
-- The orchestrator is a fresh child session with **zero tools**. It drafts a
-  bounded JSON brief for each worker or fixer, or stops with a reason. The plugin
-  follows the approved step order and supplies the original scope and acceptance
-  criteria alongside the brief.
-- Planners and reviewers have no `bash`, `edit` or `write` tools. Workers and
-  fixers have `read`, `edit`, `write`, `grep`, `find`, `ls`, and **no shell by
-  default**.
-- Child resource loaders disable inherited extensions, MCP, skills, prompt
-  templates, themes and project context files. The parent's extensions are not
-  loaded into a role.
-- The reviewer receives the cumulative `git diff` from the baseline and the
-  acceptance criteria, never a worker transcript.
-- `approved` is emitted only when every plan step is done, every configured
-  check passes, the reviewer approved with **no blocking findings**, the diff
-  was not truncated, and the candidate tree differs from the baseline. `minor`
-  and `nit` are shown as recommendations for the approved candidate.
-- The parent session receives only bounded `ui.notify` receipts. Approval state
-  is stored with `pi.appendEntry()` as a custom entry, which does **not** enter
-  model context and survives `/reload`/resume of the same parent session.
-- The relay never commits, pushes, resets, checks out, cleans or stashes, and
-  never writes your real Git index.
+- Plan requires a **clean, checked-out Git branch** with an existing commit.
+  Staged, unstaged and non-ignored untracked files block the relay before any
+  role runs. The relay does not stash or reset user changes.
+- Each stage uses a detached Git worktree in a private scratch repository.
+- Steps with `dependsOn: []` on disjoint files may run in parallel in separate
+  stages (up to `maxParallel`); their trees are merged by path. Two stages that
+  change the same path differently fail closed.
+- After combined review and checks, Git fast-forwards the original branch,
+  index and working tree to the exact reviewed commit. A changed source branch
+  or commit, new local edits, or an ignored-path collision blocks the merge.
+- Each role call creates a fresh `createAgentSession()` with
+  `SessionManager.inMemory()`; no parent history or previous role transcript is
+  included. Every role session uses the stage as its working directory.
+- Context files are captured when Plan mode is entered: the global
+  `AGENTS.md` from the agent directory plus the project chain rooted at the
+  operator's original directory. The SDK's own discovery order and content are
+  kept, but an existing instruction file the SDK would silently skip because it
+  is unreadable or not a regular file makes the entry fail closed instead of
+  running with partial or fallback policy. Fresh roles receive that captured
+  content; roles never re-read it from the live tree or the stage, and nothing
+  in it can change their tool allowlists.
+- The orchestrator is a fresh child session with **zero tools**. It authors a
+  bounded JSON brief for each worker or fixer, or stops with a reason. It never
+  sees the diff, role transcripts or raw check logs, and cannot change the plan
+  or the gate.
+- Reviewers have no `bash`, `edit` or `write` tools. Workers and fixers have
+  `read`, `edit`, `write`, `grep`, `find`, `ls`, and no shell. Tool rights are
+  SDK allowlists, not an OS sandbox.
+- The reviewer receives the cumulative `git diff` from the approved snapshot and
+  the acceptance criteria, never a worker transcript.
+- The parent stays **read-only for the whole run**, including while the selector
+  is open and while stages execute. Original tool rights return only after the
+  run has finished or was cancelled. Input is locked while a run is active.
+- `approved` is emitted only when every step is done, every configured check
+  passes, the reviewer approved with no blocking findings, the diff was not
+  truncated, and the candidate differs from the baseline. `minor` and `nit` are
+  shown as recommendations for the approved candidate.
+- The parent session receives only bounded `ui.notify` receipts. Role
+  transcripts and raw check output never enter the parent model history.
 
 ## Workflow
 
-1. `/relay-plan <task>` checks the repo is clean at `HEAD`, loads
-   `.pi/review-relay.json`, runs the read-only planner, validates the plan and
-   appends a pending record to the parent session. The receipt starts with
-   `relay: plan <plan-id> ready` and the exact `/relay-run <plan-id>` line.
-2. `/relay-run <plan-id>` in the same parent session re-checks trust, config,
-   the exact plan bytes/hash, the baseline commit and a clean tree. Only then is
-   the plan marked consumed (single use) and the relay starts. Typing the wrong
-   ID is rejected without consuming the plan.
-3. The plugin takes the next approved step in order. The orchestrator writes
-   its objective, approach, guardrails, and verification plan. A fresh worker
-   receives that brief, the exact tree ID, and the original approved scope and
+1. Enter Plan mode. The plugin snapshots the workspace and captures context.
+2. The parent model investigates and ends a turn with one final
+   ` ```relay-plan ` block.
+3. Pi offers Execute / Continue / Cancel. Execute binds that exact plan and
+   snapshot; the same plan cannot start a second run.
+4. The plan's first ready steps start in isolated stages. The orchestrator writes
+   the objective, approach, guardrails and verification plan; a fresh worker
+   gets that brief, the exact candidate tree ID and the original scope and
    acceptance criteria. No tree change is a failure.
-4. Checks run. A fresh reviewer reads the cumulative diff and acceptance
-   criteria. `changes_requested` requires a blocking finding: a defect,
-   regression, missed requirement or concrete risk. An `approve` may still
-   include advisory `minor` and `nit` findings.
-5. For blockers, the orchestrator sees only short summaries and may group a
-   subset into a new brief. The fresh fixer gets the exact tree, approved
-   contract and evidence for the chosen blockers; a fresh reviewer then
-   reviews the new candidate. Total fixes are capped by `maxFixRounds`.
-6. A stale tree, truncated diff, inconsistent review, remaining blocker or
-   failed mandatory final check prevents approval. Advisories do not trigger a
-   fix. The brief cannot change the plan or override the gate.
+5. After each step's review, completed trees are joined. Once all steps are
+   done, a fresh final stage runs the operator checks and one cumulative review
+   against the original snapshot.
+6. A blocking finding gets a bounded fix brief and a fresh fixer; a fresh review
+   judges the new candidate. Total fixes are capped by `maxFixRounds`.
+7. A stale source, truncated diff, inconsistent review, remaining blocker or
+   failed mandatory check prevents approval and prevents `apply`. Advisories do
+   not trigger a fix.
 
 ## Roles and tools
 
 | Role | Purpose | Tools | Session |
 | --- | --- | --- | --- |
-| planner | inspect the repo and draft steps | `read`, `grep`, `find`, `ls` | fresh in-memory per `/relay-plan` |
+| parent (Plan) | read-only planning and the plan artifact | `read`, `grep`, `find`, `ls` | the parent session |
 | orchestrator | draft implementation and repair briefs | none (`noTools: "all"`) | fresh in-memory per brief |
 | worker | implement one scoped step | `read`, `edit`, `write`, `grep`, `find`, `ls` | fresh in-memory per step |
 | fixer | resolve selected blockers | same as worker | fresh in-memory per fix (model defaults to worker) |
 | reviewer | judge the cumulative diff | `read`, `grep`, `find`, `ls` | fresh in-memory per review |
 
-## Approval state
+Child resource loaders disable inherited extensions, MCP, skills, prompt
+templates, themes and live context discovery. The parent's extensions are not
+loaded into a role.
 
-Pending plans are stored in the **parent session** as a custom entry
-(`customType: "review-relay.pending.v1"`) via `pi.appendEntry`. This entry is not
-part of LLM context. `/relay-run` reads the latest entry for this session, so the
-plan survives `/reload` and resume of the same session. Starting a run appends a
-`consumed` tombstone before dispatch, making the approved plan single-use. A new
-`/relay-plan` appends a new record. There is no separate state file and no
-cross-session approval.
+## Workspace details
 
-The receipt is bounded to 1500 characters. The plan ID and the
-`/relay-run <plan-id>` line are always first, so a long plan is still
-approvable; only later step lines may be elided.
+The relay seeds a private scratch Git repository from the approved base commit.
+It removes scratch when a run ends normally; a merge refusal after review retains
+the approved commit and reports its hash and private Git store.
 
-## Git behaviour
-
-The working-tree tree SHA is computed with a **throwaway index**
-(`GIT_INDEX_FILE` in a temporary directory): seed from the baseline tree,
-`git add -A` into the temporary index, then `git write-tree`. Your real
-`.git/index`, working tree, refs and stash are never written.
-
-Covered: tracked edits/additions/deletions and untracked, non-ignored files.
-Not covered: ignored files (invisible to the fingerprint, diff and reviewer),
-binary content beyond `Binary files differ`, submodule contents, changes outside
-the repository top level, and changes made and reverted between observations.
-The relay covers the whole repository top level even when Pi was started in a
-subdirectory.
+Automatic integration targets Linux x86-64 or arm64 on ext-family filesystems
+and Apple Silicon macOS on local, writable APFS with ownership enabled. Both
+require `python3` for the metadata preflight. The relay refuses paths where Git
+could change existing access or discard unsupported metadata such as ACLs or
+extended attributes, and ambiguous APFS spellings. It does not reset or roll back
+the live checkout. Plain directories, bare repositories, detached or unborn
+branches, sparse checkouts, and submodules are not supported.
 
 ## Limits and trust boundaries
 
-- **No OS sandbox.** A worker/fixer can read any file the Pi process can read and
-  modify anything inside the checkout. Use a dedicated worktree for untrusted
-  tasks.
+- **No OS sandbox.** A worker/fixer can modify anything inside its stage and read
+  what the Pi process can read. Use a dedicated checkout for untrusted tasks.
 - Tool restrictions are SDK tool allowlists, not an OS sandbox.
 - Checks are arbitrary operator-configured shell commands and are trusted code.
-- `git add` can honour repository clean/smudge and textconv attributes; the
-  relay disables textconv and external diffs for its own diff, but only run it in
-  repositories you trust.
-- **Cancellation:** each child role call is bounded by `sessionTimeoutMs`; on
-  timeout the adapter calls `session.abort()` and disposes the session. A run
-  is not resumable after failure; inspect the tree and run `/relay-plan` again.
-- **No auto-commit** and no automatic branching, worktrees or stash management.
 - Diff truncation is a hard blocker; approval never happens on a truncated diff.
-- The parent session only sees receipts; role transcripts live in short-lived
-  in-memory sessions and are not copied into the parent.
+- Snapshot size limits (`maxFiles`, `maxBytes`, `maxFileBytes`) fail closed rather
+  than silently omitting content.
+- **Cancellation:** each child role call is bounded by `sessionTimeoutMs`; on
+  timeout the adapter aborts and disposes the session. A run is not resumable
+  after failure; inspect the tree and enter Plan mode again.
+- The final commit is local. The relay does not push or change the stash.
 
 ## Failure codes
 
@@ -212,8 +243,15 @@ subdirectory.
 | `model_metadata_invalid` / `model_mismatch` | host model metadata does not match the config |
 | `not_a_git_repository` / `git_missing` / `git_failed` | Git inspection failed |
 | `no_baseline_commit` | repository has no `HEAD` |
-| `malformed_plan` | planner output is not a valid step plan |
-| `stale_baseline` / `stale_tree` | tree changed outside a role dispatch |
+| `malformed_plan` / `invalid_plan` | the plan block is not a valid, unique, final plan |
+| `invalid_workspace` / `not_a_directory` | the workspace adapter returned no usable snapshot |
+| `unsupported_source` / `unsupported_gitlink` / `nested_repository` | unsupported repository layout |
+| `snapshot_too_large` / `snapshot_failed` / `ambiguous_snapshot` | the snapshot could not be represented safely |
+| `unknown_tree` / `base_mismatch` / `stage_conflict` / `stage_busy` | stages do not compose |
+| `source_changed` / `stale_source` | the user's directory moved away from the approved snapshot |
+| `ignored_collision` / `untracked_collision` / `apply_conflict` | applying would overwrite something it must not |
+| `apply_failed` / `apply_rollback_failed` / `apply_verification_failed` | a write-back failed and was rolled back |
+| `stale_tree` | a stage changed outside a role dispatch |
 | `no_progress` | a worker or fixer changed nothing |
 | `malformed_brief` | orchestrator output does not match the brief protocol |
 | `malformed_review` | reviewer output is malformed or self-contradictory |
@@ -228,21 +266,49 @@ subdirectory.
 npm test        # node --test test/  (no npm install needed)
 runtime=$(mktemp -d)
 npm install --prefix "$runtime" @earendil-works/pi-coding-agent@1.9.0
+PI_RUNTIME="$runtime" node integration/verify-context.mjs
 PI_RUNTIME="$runtime" python3 integration/verify-pi.py
 ```
 
 The offline suite covers the shared core (plan/brief/review protocols, gate,
-Git fingerprinting, checks, relay state machine), the Pi adapter with an injected
-fake host (fresh in-memory sessions, exact model, tool allowlists, isolation,
-timeouts, final-message handling) and command/approval glue (visible plan ID,
-wrong-ID rejection, byte/hash binding, baseline moves, trust, config, bounded
-receipts, single-use approval).
+Git and workspace snapshots, checks, relay state machine), the Pi adapter with
+an injected fake host (fresh in-memory sessions, exact model, tool allowlists,
+stage cwd, captured context, suppressed candidate system/append prompts,
+timeouts, final-message handling) and Plan glue (entry snapshot, current final
+plan only, superseded-plan rejection, persisted exact approval, explicit
+Execute/Cancel, single-use approval, abort revocation, command/shell lock,
+serialized snapshot creation, source verification, bounded receipts, plain
+directories).
 
-Unit tests load the adapter with an injected host. The integration check loads
-the shipped extension from a clean checkout in actual Pi RPC, using only local
-scripted OpenAI-compatible endpoints. It covers role routing, tool allowlists,
-fresh contexts, plan approval, the fix/re-review cycle and rejection on failed
-checks. It does not call production providers.
+The integration check loads the shipped extension from a clean checkout in real
+Pi RPC with only local scripted OpenAI-compatible endpoints. It answers the real
+Plan selector over RPC and covers:
+
+- advisory-only approval with a real `write` tool and no fixer;
+- a blocking review followed by a real fix in a fresh fixer session and a fresh
+  review;
+- a final-candidate fix, where the adapter forwards the full plan (`steps`) to
+  the fixer prompt rather than only the null step;
+- a failed mandatory check that blocks approval and write-back;
+- Cancel that leaves the working tree, index and snapshots untouched;
+- abort that dismisses the held selector, ignores a late Execute response and
+  leaves the working tree untouched;
+- candidate-owned `.pi/SYSTEM.md`/`.pi/APPEND_SYSTEM.md` in the stage that must
+  not reach any role (including the reviewer), while captured `AGENTS.md` rules
+  must reach all of them;
+- a skipped lower-priority unreadable instruction file that must not disturb
+  that policy, and an unreadable applicable `AGENTS.md` that fails closed before
+  planning;
+- the same flow in a directory that is not a Git repository.
+
+`integration/verify-context.mjs` also compares the fail-closed capture with the
+installed 1.9.0 loader on a real tree: exact order/content parity when readable,
+and rejection of the SDK's silent fallback for an unreadable or invalid
+applicable file.
+
+Every scripted request is checked for its role, tool allowlist, exact candidate
+tree, unchanged scope/acceptance, and the absence of diffs, role transcripts and
+raw check output. It does not call production providers.
 
 ## License
 

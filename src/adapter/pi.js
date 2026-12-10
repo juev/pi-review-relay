@@ -6,21 +6,25 @@
  * The relay core stays host-neutral.
  */
 
+import { lstatSync, readFileSync, statSync } from "node:fs"
+import path from "node:path"
+
 import { runChecks } from "../core/checks.js"
-import { diffTrees, worktreeTree } from "../core/git.js"
 import {
   briefFixPrompt,
   briefStepPrompt,
   fixerPrompt,
-  plannerPrompt,
   reviewerPrompt,
   workerPrompt,
 } from "../core/prompts.js"
 import { RelayError } from "../errors.js"
 
-/** Tool allowlists by role. Pi has no glob tool; `find`/`grep`/`ls` cover it. */
+/**
+ * Tool allowlists by role. Pi has no glob tool; `find`/`grep`/`ls` cover it.
+ * Planning is done by the parent session's selected model in Plan mode, so
+ * there is no planner child session and no planner role here.
+ */
 export const ROLE_TOOLS = Object.freeze({
-  planner: Object.freeze(["read", "grep", "find", "ls"]),
   orchestrator: Object.freeze([]),
   worker: Object.freeze(["read", "edit", "write", "grep", "find", "ls"]),
   fixer: Object.freeze(["read", "edit", "write", "grep", "find", "ls"]),
@@ -29,8 +33,14 @@ export const ROLE_TOOLS = Object.freeze({
 
 /**
  * Child resource loader is deliberately closed: no inherited extensions,
- * skills, prompt templates, themes, project context files or MCP. The host's
- * model/auth/settings are still used through the normal SDK defaults.
+ * skills, prompt templates, themes, project context files, system prompt or
+ * append-system prompt. The host's model/auth/settings are still used through
+ * the normal SDK defaults.
+ *
+ * `noContextFiles` only disables AGENTS.md discovery. Pi still discovers a
+ * candidate `.pi/SYSTEM.md` and `.pi/APPEND_SYSTEM.md` from the stage root, so
+ * both prompt overrides are required. The captured AGENTS files are injected
+ * separately by `agentsFilesOverride` for every role, including the reviewer.
  */
 export const CHILD_LOADER_OPTIONS = Object.freeze({
   noExtensions: true,
@@ -39,6 +49,8 @@ export const CHILD_LOADER_OPTIONS = Object.freeze({
   noThemes: true,
   noContextFiles: true,
   disabledBuiltinExtensions: ["mcp", "codemode", "tool_search"],
+  systemPromptOverride: () => undefined,
+  appendSystemPromptOverride: () => [],
 })
 
 const MAX_ASSISTANT_TEXT = 200_000
@@ -187,17 +199,156 @@ async function promptWithTimeout(session, prompt, timeoutMs) {
 }
 
 /**
+ * Pi 1.9.0's context-file precedence within a directory. Kept in the same order
+ * as `loadContextFileFromDir` so the fail-closed audit below inspects exactly
+ * the candidates the host would have selected or silently skipped.
+ */
+export const CONTEXT_FILE_CANDIDATES = Object.freeze([
+  "AGENTS.override.md",
+  "AGENTS.md",
+  "AGENTS.MD",
+  "CLAUDE.md",
+  "CLAUDE.MD",
+])
+
+/**
+ * @param {string} file
+ * @returns {string | null} reason the file is not a readable regular file
+ */
+function unreadableReason(file) {
+  let stats
+  try {
+    stats = statSync(file)
+  } catch (error) {
+    return `cannot stat: ${error?.message ?? error}`
+  }
+  if (!stats.isFile()) return "not a regular file"
+  try {
+    readFileSync(file, "utf8")
+  } catch (error) {
+    return `cannot read: ${error?.message ?? error}`
+  }
+  return null
+}
+
+function hasContextEntry(file) {
+  try {
+    // Check the directory entry without following an unreadable link target.
+    lstatSync(file)
+    return true
+  } catch (error) {
+    if (error.code === "ENOENT") return false
+    throw new RelayError("context_unreadable", `cannot inspect project instructions ${file}: ${error.message}`)
+  }
+}
+
+/**
+ * The Pi SDK silently skips an instruction file it cannot read. For a trusted
+ * Plan entry that would mean a role runs without policy the operator wrote, or
+ * with a lower-priority file instead. Audit exactly the host's discovery order
+ * after it loaded the files: if a candidate the host should have selected was
+ * skipped, fail instead of proceeding with a partial context.
+ *
+ * The host result itself remains the source of truth for content and order, so
+ * this only adds the fail-closed check; discovery is not duplicated for loading.
+ *
+ * @param {{ cwd: string, agentDir: string, files: any[] }} input
+ */
+export function assertContextDiscoveryComplete({ cwd, agentDir, files }) {
+  const loaded = Array.isArray(files) ? files : []
+  const chosenByDir = new Map()
+  for (const file of loaded) {
+    if (typeof file?.path !== "string") continue
+    const resolved = path.resolve(file.path)
+    const dir = path.dirname(resolved)
+    if (!chosenByDir.has(dir)) chosenByDir.set(dir, resolved)
+  }
+
+  const dirs = []
+  const seen = new Set()
+  const addDir = (dir) => {
+    const resolved = path.resolve(dir)
+    if (seen.has(resolved)) return
+    seen.add(resolved)
+    dirs.push(resolved)
+  }
+  addDir(agentDir)
+  let current = path.resolve(cwd)
+  while (true) {
+    addDir(current)
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+
+  for (const dir of dirs) {
+    const candidates = CONTEXT_FILE_CANDIDATES.map((name) => path.join(dir, name))
+    const chosen = chosenByDir.get(dir)
+    if (chosen) {
+      const index = candidates.indexOf(chosen)
+      if (index < 0) continue
+      // The host could only pick a later candidate after skipping an earlier
+      // existing one as unreadable or not a regular file.
+      for (const earlier of candidates.slice(0, index)) {
+        if (!hasContextEntry(earlier)) continue
+        const reason = unreadableReason(earlier) ?? "was skipped by the host"
+        throw new RelayError("context_unreadable", `cannot use project instructions ${earlier}: ${reason}`)
+      }
+      continue
+    }
+    // No loaded file from this directory. The host stops at the first existing
+    // candidate. If it is a readable regular file it was a shadowed worktree
+    // copy (the host deliberately ignores it); anything else was skipped.
+    for (const candidate of candidates) {
+      if (!hasContextEntry(candidate)) continue
+      const reason = unreadableReason(candidate)
+      if (reason) {
+        throw new RelayError("context_unreadable", `cannot use project instructions ${candidate}: ${reason}`)
+      }
+      break
+    }
+  }
+}
+
+/**
+ * Load the context files a child role may see: the global agent AGENTS.md plus
+ * the project chain rooted at the operator's original directory. Exported so the
+ * plugin can capture them once when Plan mode is entered.
+ *
+ * @param {{ cwd: string, host: any }} input
+ * @returns {Array<{ path: string, content: string }>}
+ */
+export function captureAgentsFiles({ cwd, host: mod }) {
+  const agentDir = mod.getAgentDir()
+  const files = mod.loadProjectContextFiles({ cwd, agentDir })
+  // The SDK skips unreadable instruction files and returns the rest. Reject a
+  // partial capture before it can become role context.
+  assertContextDiscoveryComplete({ cwd, agentDir, files })
+  return files
+}
+
+/**
  * Create a Pi host for one relay run.
  *
  * @param {{
  *   ctx: any,
  *   config: import("../config.js").RelayConfig,
  *   repoRoot: string,
+ *   sourceCwd?: string,
+ *   agentsFiles?: Array<{ path: string, content: string }> | null,
  *   note?: (text: string) => void,
  *   host: any,
  * }} input
  */
-export async function createPiHost({ ctx, config, repoRoot, note = () => {}, host: mod }) {
+export async function createPiHost({ ctx, config, repoRoot, sourceCwd = ctx.cwd ?? repoRoot, agentsFiles: captured = null, note = () => {}, host: mod }) {
+  const agentDir = mod.getAgentDir()
+  // Context files were captured when Plan mode was entered. Only a direct
+  // adapter caller without that capture loads them from the original cwd.
+  const agentsFiles = Array.isArray(captured) ? captured : captureAgentsFiles({ cwd: sourceCwd, host: mod })
+  // One runtime per relay host, created through the public factory so no
+  // private registry field is read. Roles still authenticate through the same
+  // agent directory (models.json / auth.json) as the parent process.
+  const sharedRuntime = typeof mod.ModelRuntime?.create === "function" ? await mod.ModelRuntime.create() : undefined
   /** @param {string} role */
   const modelFor = (role) => {
     const roleConfig = config[role]
@@ -211,13 +362,14 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
    */
   const runRole = async ({ role, prompt, tools, noTools }) => {
     const model = modelFor(role)
-    const agentDir = mod.getAgentDir()
+
     const settingsManager = mod.SettingsManager.create(repoRoot, agentDir)
     const loader = new mod.DefaultResourceLoader({
       cwd: repoRoot,
       agentDir,
       settingsManager,
       ...CHILD_LOADER_OPTIONS,
+      agentsFilesOverride: () => ({ agentsFiles }),
     })
     try {
       await loader.reload()
@@ -228,13 +380,11 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
     // A fresh in-memory manager per role call means no parent transcript and no
     // conversation shared with another role.
     const sessionManager = mod.SessionManager.inMemory(repoRoot)
-    // Reuse the parent model runtime when the registry exposes it, so providers
-    // registered at runtime by the host remain usable in the child.
-    const sharedRuntime = ctx.modelRegistry?.runtime
     let session
     try {
       const created = await mod.createAgentSession({
         cwd: repoRoot,
+        agentDir,
         model,
         ...(sharedRuntime ? { modelRuntime: sharedRuntime } : {}),
         sessionManager,
@@ -275,15 +425,6 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
     modelFor,
     note,
 
-    /** @param {{ task: string }} input */
-    async plan({ task }) {
-      return await runRole({
-        role: "planner",
-        prompt: plannerPrompt({ task, maxSteps: config.maxSteps }),
-        tools: ROLE_TOOLS.planner,
-      })
-    },
-
     /** @param {any} input */
     async brief(input) {
       const params = { ...input, task: input.plan.task }
@@ -296,7 +437,7 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
       if (kind === "fix") {
         return await runRole({
           role: "fixer",
-          prompt: fixerPrompt({ task: plan.task, step, findings, brief, candidateTree }),
+          prompt: fixerPrompt({ task: plan.task, step, steps: plan.steps, findings, brief, candidateTree }),
           tools: ROLE_TOOLS.fixer,
         })
       }
@@ -324,16 +465,6 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
     },
 
     env: {
-      /** @returns {Promise<string>} */
-      tree: async (baseTree) => await worktreeTree(repoRoot, { baseTree }),
-      /**
-       * @param {{ baseTree: string, maxBytes: number }} input
-       */
-      snapshot: async ({ baseTree, maxBytes }) => {
-        const tree = await worktreeTree(repoRoot, { baseTree })
-        const diff = await diffTrees(repoRoot, baseTree, tree, { maxBytes })
-        return { tree, diff }
-      },
       /** @returns {Promise<Array<{ name: string, ok: boolean, tail: string }>>} */
       checks: async () => await runChecks({ root: repoRoot, checks: config.checks }),
     },
