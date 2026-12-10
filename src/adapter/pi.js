@@ -9,9 +9,9 @@
 import { runChecks } from "../core/checks.js"
 import { diffTrees, worktreeTree } from "../core/git.js"
 import {
+  briefFixPrompt,
+  briefStepPrompt,
   fixerPrompt,
-  orchestratorFixPrompt,
-  orchestratorStepPrompt,
   plannerPrompt,
   reviewerPrompt,
   workerPrompt,
@@ -285,31 +285,18 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
     },
 
     /** @param {any} input */
-    async decide(input) {
-      const prompt =
-        input.phase === "step"
-          ? orchestratorStepPrompt({
-              task: input.plan.task,
-              steps: input.plan.steps,
-              receipts: input.receipts,
-              allowedSteps: input.allowedSteps,
-            })
-          : orchestratorFixPrompt({
-              task: input.plan.task,
-              receipts: input.receipts,
-              blockers: input.blockers,
-              allowedFindings: input.allowedFindings,
-            })
-      // Zero tools: the orchestrator only returns a JSON decision.
+    async brief(input) {
+      const params = { ...input, task: input.plan.task }
+      const prompt = input.phase === "step" ? briefStepPrompt(params) : briefFixPrompt(params)
       return await runRole({ role: "orchestrator", prompt, noTools: true })
     },
 
     /** @param {any} input */
-    async work({ kind, step, plan, findings, checks }) {
+    async work({ kind, step, plan, findings, brief, candidateTree }) {
       if (kind === "fix") {
         return await runRole({
           role: "fixer",
-          prompt: fixerPrompt({ task: plan.task, step, findings, checks }),
+          prompt: fixerPrompt({ task: plan.task, step, findings, brief, candidateTree }),
           tools: ROLE_TOOLS.fixer,
         })
       }
@@ -320,6 +307,8 @@ export async function createPiHost({ ctx, config, repoRoot, note = () => {}, hos
           step,
           index: plan.steps.findIndex((item) => item.id === step.id) + 1,
           total: plan.steps.length,
+          brief,
+          candidateTree,
         }),
         tools: ROLE_TOOLS.worker,
       })

@@ -77,9 +77,9 @@ function makeExtension({ trusted = true, plan = planJson(1), onPlan, onWork } = 
       if (onPlan) await onPlan({ task, repoRoot })
       return plan
     },
-    async decide(input) {
-      if (input.phase === "step") return JSON.stringify({ action: "run-step", stepId: input.allowedSteps[0] })
-      return JSON.stringify({ action: "fix", findingIds: [input.allowedFindings[0]] })
+    async brief() {
+      return JSON.stringify({ action: "proceed", objective: "Change the marker", approach: ["Edit app.txt"],
+        guardrails: ["Keep scope"], verification: ["Check the marker"] })
     },
     async work(input) {
       calls.work.push(input)
@@ -89,7 +89,7 @@ function makeExtension({ trusted = true, plan = planJson(1), onPlan, onWork } = 
     },
     async review() {
       calls.review += 1
-      return JSON.stringify({ verdict: "approve", findings: [] })
+      return JSON.stringify({ verdict: "approve", findings: [{ severity: "minor", summary: "Optional follow-up" }] })
     },
     note,
     env: {

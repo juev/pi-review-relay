@@ -79,7 +79,8 @@ different model.
 
 `checks` is required and non-empty. Approval requires at least one operator check
 to run and pass. Checks execute out of band in the plugin (never inside a child
-model session) with the plugin process's permissions.
+model session) with the plugin process's permissions. Keep local checks lightweight; put heavy
+verification on your CI runners.
 
 The relay needs a clean working tree at `HEAD`. Put `review-relay.json` under
 `.gitignore` (recommended for a local file) or commit it; an untracked config file
@@ -96,8 +97,10 @@ otherwise makes every `/relay-plan` refuse to start.
 - Steps run **sequentially** in one working tree. Each role call creates a fresh
   `createAgentSession()` with `SessionManager.inMemory()`; no parent history or
   previous role transcript is included.
-- The orchestrator is a fresh child session with **zero tools** and may return
-  only `run-step`, `fix` or `stop` with IDs the plugin gave it.
+- The orchestrator is a fresh child session with **zero tools**. It drafts a
+  bounded JSON brief for each worker or fixer, or stops with a reason. The plugin
+  follows the approved step order and supplies the original scope and acceptance
+  criteria alongside the brief.
 - Planners and reviewers have no `bash`, `edit` or `write` tools. Workers and
   fixers have `read`, `edit`, `write`, `grep`, `find`, `ls`, and **no shell by
   default**.
@@ -107,8 +110,9 @@ otherwise makes every `/relay-plan` refuse to start.
 - The reviewer receives the cumulative `git diff` from the baseline and the
   acceptance criteria, never a worker transcript.
 - `approved` is emitted only when every plan step is done, every configured
-  check passes, the reviewer approved with **zero findings**, the diff was not
-  truncated, and the candidate tree differs from the baseline.
+  check passes, the reviewer approved with **no blocking findings**, the diff
+  was not truncated, and the candidate tree differs from the baseline. `minor`
+  and `nit` are shown as recommendations for the approved candidate.
 - The parent session receives only bounded `ui.notify` receipts. Approval state
   is stored with `pi.appendEntry()` as a custom entry, which does **not** enter
   model context and survives `/reload`/resume of the same parent session.
@@ -125,22 +129,28 @@ otherwise makes every `/relay-plan` refuse to start.
    the exact plan bytes/hash, the baseline commit and a clean tree. Only then is
    the plan marked consumed (single use) and the relay starts. Typing the wrong
    ID is rejected without consuming the plan.
-3. For each step the orchestrator chooses the next pending ID. A fresh worker
-   implements only that step; no tree change is a failure.
+3. The plugin takes the next approved step in order. The orchestrator writes
+   its objective, approach, guardrails, and verification plan. A fresh worker
+   receives that brief, the exact tree ID, and the original approved scope and
+   acceptance criteria. No tree change is a failure.
 4. Checks run. A fresh reviewer reads the cumulative diff and acceptance
-   criteria and returns `approve` or `changes_requested` with findings.
-5. Findings or failing checks become blockers. The orchestrator selects from
-   the open blocker IDs; a fresh fixer resolves only those; a fresh reviewer
-   reviews again. Total fixes are capped by `maxFixRounds`.
-6. The gate runs on the current candidate. Any stale tree, failed check,
-   truncated diff, inconsistent review or open finding blocks approval.
+   criteria. `changes_requested` requires a blocking finding: a defect,
+   regression, missed requirement or concrete risk. An `approve` may still
+   include advisory `minor` and `nit` findings.
+5. For blockers, the orchestrator sees only short summaries and may group a
+   subset into a new brief. The fresh fixer gets the exact tree, approved
+   contract and evidence for the chosen blockers; a fresh reviewer then
+   reviews the new candidate. Total fixes are capped by `maxFixRounds`.
+6. A stale tree, truncated diff, inconsistent review, remaining blocker or
+   failed mandatory final check prevents approval. Advisories do not trigger a
+   fix. The brief cannot change the plan or override the gate.
 
 ## Roles and tools
 
 | Role | Purpose | Tools | Session |
 | --- | --- | --- | --- |
 | planner | inspect the repo and draft steps | `read`, `grep`, `find`, `ls` | fresh in-memory per `/relay-plan` |
-| orchestrator | choose next step / blocker set | none (`noTools: "all"`) | fresh in-memory per decision |
+| orchestrator | draft implementation and repair briefs | none (`noTools: "all"`) | fresh in-memory per brief |
 | worker | implement one scoped step | `read`, `edit`, `write`, `grep`, `find`, `ls` | fresh in-memory per step |
 | fixer | resolve selected blockers | same as worker | fresh in-memory per fix (model defaults to worker) |
 | reviewer | judge the cumulative diff | `read`, `grep`, `find`, `ls` | fresh in-memory per review |
@@ -205,7 +215,7 @@ subdirectory.
 | `malformed_plan` | planner output is not a valid step plan |
 | `stale_baseline` / `stale_tree` | tree changed outside a role dispatch |
 | `no_progress` | a worker or fixer changed nothing |
-| `malformed_decision` | orchestrator output is not a legal ID-bound decision |
+| `malformed_brief` | orchestrator output does not match the brief protocol |
 | `malformed_review` | reviewer output is malformed or self-contradictory |
 | `fix_exhausted` | fix budget exhausted |
 | `gate_blocked` | final gate rejected the candidate |
@@ -221,7 +231,7 @@ npm install --prefix "$runtime" @earendil-works/pi-coding-agent@1.9.0
 PI_RUNTIME="$runtime" python3 integration/verify-pi.py
 ```
 
-The offline suite covers the shared core (plan/decision/review protocols, gate,
+The offline suite covers the shared core (plan/brief/review protocols, gate,
 Git fingerprinting, checks, relay state machine), the Pi adapter with an injected
 fake host (fresh in-memory sessions, exact model, tool allowlists, isolation,
 timeouts, final-message handling) and command/approval glue (visible plan ID,

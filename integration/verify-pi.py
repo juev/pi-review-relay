@@ -41,7 +41,7 @@ class AiFixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def scenario(block=False):
+def scenario(mode):
     seen = []; reviews = []; writes = set()
     def reply(path, req):
         model = req['model']; history = json.dumps(req['messages']); seen.append((path, model))
@@ -54,14 +54,23 @@ def scenario(block=False):
                                     'acceptance':['fixture.txt contains correct followed by a newline']}]})
         if model == 'sol-route':
             assert not tools and 'diff --git' not in history and not any(m in history for m in MARKERS)
-            return answer({'action':'fix','findingIds':['F1']} if 'open blockers' in history.lower() else
-                          {'action':'run-step','stepId':'S1'})
+            repair = 'Open blockers' in history
+            assert not repair or mode == 'repair'
+            directive = {'action':'proceed','objective':'Repair exact output' if repair else 'Implement exact output',
+                         'approach':['Replace fixture value'],'guardrails':['Do not edit another file'],
+                         'verification':['Read the newline-terminated value']}
+            if repair:
+                directive['findingIds'] = ['F1']
+            return answer(directive)
         if model in ('flash-test', 'flash-fix'):
             assert 'write' in tools and not {'bash', 'powershell'} & tools, tools
             if model not in writes:
                 assert MARKERS[0] not in history
+                assert ('Repair exact output' if model == 'flash-fix' else 'Implement exact output') in history
+                assert 'fixture.txt contains correct followed by a newline' in history
+                assert re.search(r'Current working tree ID \(exact\): [a-f0-9]{40,64}', history)
                 writes.add(model)
-                args = {'path':'fixture.txt','content':'defective\n' if model=='flash-test' else 'correct\n'}
+                args = {'path':'fixture.txt','content':'correct\n' if model=='flash-fix' or mode=='advisory' else 'defective\n'}
                 return {'tool_calls':[{'index':0,'id':'call_'+model,'type':'function',
                                        'function':{'name':'write','arguments':json.dumps(args)}}]}
             return {'content':MARKERS[model=='flash-fix']}
@@ -72,11 +81,12 @@ def scenario(block=False):
             assert 'one deliberate regression' not in history  # prior review result is not in this context
             first = not reviews
             reviews.append(history)
-            assert ('+defective' if first else '+correct') in history
-            if first and not block:
-                return answer({'verdict':'changes_requested','findings':[{'severity':'nit','file':'fixture.txt',
+            assert ('+defective' if first and mode != 'advisory' else '+correct') in history
+            if first and mode == 'repair':
+                return answer({'verdict':'changes_requested','findings':[{'severity':'blocking','file':'fixture.txt',
                                'summary':'one deliberate regression','instruction':'Restore correct output'}]})
-            return answer({'verdict':'approve','findings':[]})
+            return answer({'verdict':'approve','findings':[{'severity':s,'file':'fixture.txt','summary':'Optional '+s}
+                            for s in ('minor','nit')]})
         raise ValueError('unexpected model '+model)
 
     with tempfile.TemporaryDirectory() as td, http.server.ThreadingHTTPServer(('127.0.0.1',0), AiFixture) as ai:
@@ -93,8 +103,8 @@ def scenario(block=False):
                             'apiKey':'local-fixture','models':[{'id':m}]} for p,m in ROLES.values()}
             (agent/'models.json').write_text(json.dumps({'providers':providers}))
             options = {'roles':{r:{'provider':p,'model':m} for r,(p,m) in ROLES.items()},
-                       'maxFixRounds':0 if block else 2,
-                       'checks':[{'name':'acceptance','command':"printf 'FIXTURE_RAW_CHECK_LOG\\n'; " + ('false' if block else 'test -s fixture.txt')}]}
+                       'maxFixRounds':0 if mode=='check' else 2,
+                       'checks':[{'name':'acceptance','command':"printf 'FIXTURE_RAW_CHECK_LOG\\n'; " + ('false' if mode=='check' else 'test -s fixture.txt')}]}
             (project/'.pi/review-relay.json').write_text(json.dumps(options))
             def git(*args):
                 return subprocess.check_output(['git',*args], cwd=project, env=env,text=True,stderr=subprocess.DEVNULL).strip()
@@ -136,12 +146,16 @@ def scenario(block=False):
                     messages = request('messages',type='get_messages')
                     assert all(m not in json.dumps(messages) and m not in receipt_text() for m in MARKERS)
                     assert not ai.errors, ai.errors
-                    assert len(reviews)==(1 if block else 2), seen
-                    assert set(seen)=={('/'+p+'/v1/chat/completions',m) for role,(p,m) in ROLES.items() if not (block and role=='fixer')}, seen
-                    assert ('approved' in receipt_text() and 'fix_exhausted' not in receipt_text()) if not block else ('fix_exhausted' in receipt_text() and 'approved' not in receipt_text().splitlines()[-1]), receipt_text()
-                    assert (project/'fixture.txt').read_text()==('defective\n' if block else 'correct\n')
+                    assert len(reviews)==(2 if mode=='repair' else 1), seen
+                    assert set(seen)=={('/'+p+'/v1/chat/completions',m) for role,(p,m) in ROLES.items() if role!='fixer' or mode=='repair'}, seen
+                    receipt = receipt_text()
+                    if mode == 'check':
+                        assert 'fix_exhausted' in receipt and 'relay: approved' not in receipt, receipt
+                    else:
+                        assert all(s in receipt for s in ('relay: approved','Optional minor','Optional nit')), receipt
+                    assert (project/'fixture.txt').read_text()==('defective\n' if mode=='check' else 'correct\n')
                     assert git('rev-parse','HEAD')==base and git('status','--porcelain')==' M fixture.txt'.strip()
-                    print('PASS', 'Mandatory-check gate' if block else 'Exact model routes, fresh fix/re-review and parent isolation')
+                    print('PASS', {'advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate'}[mode])
                 except Exception:
                     err.seek(0); print(err.read()); print(log[-10:]); raise
                 finally:
@@ -153,5 +167,5 @@ def scenario(block=False):
 
 
 if __name__ == '__main__':
-    scenario()
-    scenario(block=True)
+    for mode in ('advisory','repair','check'):
+        scenario(mode)

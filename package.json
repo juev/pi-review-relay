@@ -1,6 +1,6 @@
 {
   "name": "pi-review-relay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Plan-first review relay for Pi: read-only planner, ID-only orchestrator, scoped workers, bounded fixes and an independent reviewer gate.",
   "type": "module",
   "license": "MIT",

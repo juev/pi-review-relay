@@ -12,7 +12,7 @@ import path from "node:path"
 import { parseConfig } from "./config.js"
 import { headInfo, inspectBaseline, resolveRepoRoot } from "./core/git.js"
 import { parsePlan, pendingRecord, planHash, verifyPending } from "./core/plan.js"
-import { runRelay } from "./core/relay.js"
+import { approvalMessages, runRelay } from "./core/relay.js"
 import { RelayError, RelayStop } from "./errors.js"
 
 export const PLUGIN_ID = "review-relay"
@@ -344,20 +344,13 @@ async function handleRun(pi, ctx, args, deps) {
       },
       env: host.env,
       ports: {
-        decide: host.decide,
+        brief: host.brief,
         work: host.work,
         review: host.review,
         note: host.note,
       },
     })
-    notify(
-      ctx,
-      [
-        `relay: approved — ${result.steps.length} step(s), ${result.fixRounds} fix round(s)`,
-        `candidate tree ${result.candidateTree.slice(0, 12)}; checks passed; reviewer approved with no findings.`,
-        "Changes are uncommitted in your working tree. The relay never commits.",
-      ].join("\n"),
-    )
+    for (const message of approvalMessages(result)) notify(ctx, message)
   } finally {
     active.delete(repoRoot)
   }

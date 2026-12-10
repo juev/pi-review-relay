@@ -117,11 +117,14 @@ const plan = {
   steps: [{ id: "S1", title: "one", scope: "a.js", acceptance: ["works"] }],
 }
 const step = plan.steps[0]
+const brief = { action: "proceed", objective: "Implement the change", approach: ["Edit a.js"],
+  guardrails: ["Keep scope"], verification: ["Inspect the result"] }
+const candidateTree = "1234567890abcdef"
 
 test("every role gets a fresh in-memory child session with the exact model", async () => {
   const responses = [
     JSON.stringify({ steps: [{ id: "S1", title: "one", scope: "a.js", acceptance: ["works"] }] }),
-    JSON.stringify({ action: "run-step", stepId: "S1" }),
+    JSON.stringify(brief),
     "worker summary",
     JSON.stringify({ verdict: "approve", findings: [] }),
     "fixer summary",
@@ -133,10 +136,10 @@ test("every role gets a fresh in-memory child session with the exact model", asy
     await piHost.plan({ task: "do a thing" }),
     JSON.stringify({ steps: [{ id: "S1", title: "one", scope: "a.js", acceptance: ["works"] }] }),
   )
-  await piHost.decide({ phase: "step", plan, receipts: [], allowedSteps: ["S1"] })
-  await piHost.work({ kind: "step", step, plan })
+  await piHost.brief({ phase: "step", plan, step, index: 1, total: 1, receipts: [], candidateTree })
+  await piHost.work({ kind: "step", step, plan, brief, candidateTree })
   await piHost.review({ plan, steps: [step], diff: "diff --git", truncated: false, files: [] })
-  await piHost.work({ kind: "fix", step, plan, findings: [], checks: [] })
+  await piHost.work({ kind: "fix", step, plan, findings: [], brief, candidateTree })
 
   assert.equal(created.length, 5)
   assert.equal(new Set(created.map((item) => item.options.sessionManager)).size, 5)
