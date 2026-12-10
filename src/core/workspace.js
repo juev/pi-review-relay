@@ -84,13 +84,13 @@ for file in sys.argv[1:]:
         print('unknown')
 `
 
-async function assertPlainMetadata(paths) {
+async function assertPlainMetadata(paths, scratch) {
   // Bounded argv and output; one process per batch rather than per path.
   for (let start = 0; start < paths.length; start += 64) {
     const batch = paths.slice(start, start + 64)
     let result
     try {
-      const probe = DARWIN ? [DARWIN_HELPER] : ["-c", METADATA_PROBE]
+      const probe = DARWIN ? [DARWIN_HELPER, "--reference", scratch] : ["-c", METADATA_PROBE]
       result = await runFile("python3", ["-I", "-S", ...probe, ...batch], {
         cwd: "/", timeout: 10_000, maxBuffer: 16_384,
       })
@@ -844,7 +844,7 @@ async function lstatOrNull(absolute) {
   catch (error) { if (error.code === "ENOENT") return null; throw error }
 }
 
-async function assertGitMetadata(root, changes, base, candidate) {
+async function assertGitMetadata(root, changes, base, candidate, scratch) {
   const rootStat = await fs.lstat(root)
   if (!DARWIN && (process.platform !== "linux" || !["x64", "arm64"].includes(process.arch) ||
     (await fs.statfs(root).catch(() => null))?.type !== 0xef53)) {
@@ -901,7 +901,7 @@ async function assertGitMetadata(root, changes, base, candidate) {
       }
     }
   }
-  await assertPlainMetadata([...checked.keys()])
+  await assertPlainMetadata([...checked.keys()], scratch)
 }
 
 /** Open a clean, attached Git worktree and bind its exact branch, HEAD and tree. */
@@ -935,7 +935,7 @@ export async function openWorkspace(directory, options = {}) {
   let baseEntries
   try {
     // mkdtemp's 0700 alone does not prove an APFS directory has no inherited ACL.
-    if (DARWIN) await assertPlainMetadata([scratch])
+    if (DARWIN) await assertPlainMetadata([scratch], scratch)
     await fs.mkdir(store.tmpDir)
     await gitOk(["init", "--quiet", "--bare", `--object-format=${store.objectFormat}`, store.gitDir])
     for (const [key, value] of [["core.autocrlf", "false"], ["core.fileMode", "true"], ["core.symlinks", "true"],
@@ -955,7 +955,7 @@ export async function openWorkspace(directory, options = {}) {
     throw error
   }
 
-  const trees = new Map([[baseline, { commit: head, base: null }]])
+  const trees = new Map([[baseline, { commit: head, bases: new Set() }]])
   const materialized = new Set([baseline])
   const stages = new Set()
   let stageCounter = 0
@@ -975,6 +975,12 @@ export async function openWorkspace(directory, options = {}) {
 
   function ensureOpen() {
     if (disposed) fail("workspace_disposed", "the workspace has already been disposed")
+  }
+
+  function rememberTree(tree, commit, base) {
+    const record = trees.get(tree)
+    if (record) record.bases.add(base)
+    else trees.set(tree, { commit, bases: new Set([base]) })
   }
 
   /**
@@ -1092,7 +1098,7 @@ export async function openWorkspace(directory, options = {}) {
         ensureOpen()
         if (handleDisposed) fail("stage_disposed", "this stage has already been disposed")
         const snapshot = await snapshotTree(directory, { store, limits })
-        if (!trees.has(snapshot.tree)) trees.set(snapshot.tree, { commit: snapshot.commit, base: baseTree })
+        rememberTree(snapshot.tree, snapshot.commit, baseTree)
         materialized.add(snapshot.tree)
         return snapshot.tree
       },
@@ -1136,14 +1142,13 @@ export async function openWorkspace(directory, options = {}) {
     for (const candidate of unique) {
       const record = trees.get(candidate)
       if (!record) fail("unknown_tree", "integrate received a tree that does not belong to this workspace")
-      if (record.base !== baseTree) {
+      if (!record.bases.has(baseTree)) {
         fail("base_mismatch", "a candidate was staged from a different base tree", {
           candidate,
           expected: baseTree,
-          actual: record.base,
+          actual: [...record.bases],
         })
       }
-      if (candidate === baseTree) continue
       const candidateTree = await readTree(candidate, store)
       const changes = await readChanges(baseTree, candidate, store)
       for (const change of changes) {
@@ -1240,10 +1245,8 @@ export async function openWorkspace(directory, options = {}) {
           found: actual.size,
         })
       }
-      if (!trees.has(tree)) {
-        const commit = await commitSnapshot(tree, store)
-        trees.set(tree, { commit, base: baseTree })
-      }
+      const commit = trees.get(tree)?.commit ?? await commitSnapshot(tree, store)
+      rememberTree(tree, commit, baseTree)
       return tree
     } finally {
       await fs.rm(indexPath, { force: true })
@@ -1320,12 +1323,12 @@ export async function openWorkspace(directory, options = {}) {
         env, input: Buffer.from(`${commit}\n^${head}\n`),
       })).toString().trim()
       if (pack.length !== head.length || !oid.test(pack)) fail("candidate_mismatch", "could not identify the reviewed Git object pack")
-      await assertGitMetadata(root, changes, baseEntries, candidate)
+      await assertGitMetadata(root, changes, baseEntries, candidate, scratch)
       await gitOk(["-C", root, "index-pack", "--stdin"], {
         env: sourceEnv(), input: createReadStream(`${prefix}-${pack}.pack`), what: "import reviewed objects",
       })
       await verifySource()
-      await assertGitMetadata(root, changes, baseEntries, candidate)
+      await assertGitMetadata(root, changes, baseEntries, candidate, scratch)
       await assertSourceReady(root, gitDir)
       await verifyCheckoutAttrs(sourceEnv())
       await verifyIdentity(head)

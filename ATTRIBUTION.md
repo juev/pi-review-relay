@@ -1,9 +1,9 @@
 # Attribution
 
 `pi-review-relay` reuses the host-neutral relay core from the same author's
-`opencode-review-relay` (targeting OpenCode 2.5.1). The files below are copied
-byte-for-byte from commit `7982231503dfc3eebb0f5dee982358756db7fc4d`. They are not a new external dependency and are
-covered by the MIT license in [LICENSE](./LICENSE).
+`opencode-review-relay` (targeting OpenCode 2.5.1). The tables list the original
+files and hashes from commit `7982231503dfc3eebb0f5dee982358756db7fc4d`. This code
+is covered by the MIT license in [LICENSE](./LICENSE).
 
 | File | SHA-256 |
 | --- | --- |
@@ -22,7 +22,7 @@ covered by the MIT license in [LICENSE](./LICENSE).
 | `src/core/workspace.js` | `55b089894b52c4de5e95c55281f06f0fdeb0eac091f4484cfb394d37dd7682c6` |
 | `src/errors.js` | `d06cfa2054ca2b8021cdf44a2d8bad6440703295845b7c87bf2d184f7ce91d5f` |
 
-The following core tests are copied verbatim from the same snapshot:
+The core tests came from the same snapshot:
 
 | File | SHA-256 |
 | --- | --- |
@@ -39,5 +39,6 @@ The following core tests are copied verbatim from the same snapshot:
 
 The Pi adapter, command glue, package manifest, configuration example,
 `test/pi-adapter.test.js`, `test/pi-plugin.test.js` and documentation are
-original to this repository. If the shared core changes
-upstream, this table and the copied files are updated together.
+original to this repository. The Pi port has since changed the APFS metadata
+probe and Git workspace integration in `src/core/workspace-darwin.py` and
+`src/core/workspace.js`, along with their tests.

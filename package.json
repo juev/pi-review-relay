@@ -4,6 +4,10 @@
   "description": "Plan-first review relay for Pi: read-only planner, ID-only orchestrator, scoped workers, bounded fixes and an independent reviewer gate.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/juev/pi-review-relay.git"
+  },
   "engines": {
     "node": ">=22"
   },
@@ -20,7 +24,7 @@
     ".pi/review-relay.example.json"
   ],
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "keywords": [
     "pi-package",

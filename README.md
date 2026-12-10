@@ -21,23 +21,20 @@ The relay core, plan/brief/review protocols and checks are shared snapshots; the
 Pi adapter, Plan UX and workspace handoff are host-specific. See
 [ATTRIBUTION.md](./ATTRIBUTION.md).
 
-## Install (source only)
+## Install
 
-The package is **not published on npm**. Install from the Forgejo repository or a
-local checkout:
+Install the published package from npm:
 
 ```bash
-# trusted source checkout
-git clone ssh://git@git.evsyukov.org:443/juev/pi-review-relay.git
-
-# Point settings.json at the checkout
-# "extensions": ["/absolute/path/to/pi-review-relay"]
+pi install npm:pi-review-relay
 ```
 
-For a one-off launch, load the entry point directly:
+To try the GitHub checkout without installing the package, load the entry point
+directly:
 
 ```bash
-pi -e /absolute/path/to/pi-review-relay/src/index.js
+git clone https://github.com/juev/pi-review-relay.git
+pi -e "$PWD/pi-review-relay/src/index.js"
 ```
 
 The manifest in `package.json` declares `pi.extensions: ["./src/index.js"]`.
@@ -212,11 +209,13 @@ the approved commit and reports its hash and private Git store.
 
 Automatic integration targets Linux x86-64 or arm64 on ext-family filesystems
 and Apple Silicon macOS on local, writable APFS with ownership enabled. Both
-require `python3` for the metadata preflight. The relay refuses paths where Git
-could change existing access or discard unsupported metadata such as ACLs or
-extended attributes, and ambiguous APFS spellings. It does not reset or roll back
-the live checkout. Plain directories, bare repositories, detached or unborn
-branches, sparse checkouts, and submodules are not supported.
+require `python3` for the metadata preflight. The relay refuses ambiguous APFS
+spellings and paths where Git could change access or lose metadata. On APFS, the
+sole `com.apple.provenance` attribute is accepted if it matches the OS-assigned
+value on the fresh scratch directory on the same filesystem. ACLs and other
+extended attributes still block automatic integration. Plain directories, bare
+repositories, detached or unborn branches, sparse checkouts, and submodules are
+not supported.
 
 ## Limits and trust boundaries
 
@@ -263,7 +262,7 @@ branches, sparse checkouts, and submodules are not supported.
 ## Development
 
 ```bash
-npm test        # node --test test/  (no npm install needed)
+npm test        # no npm install needed
 runtime=$(mktemp -d)
 npm install --prefix "$runtime" @earendil-works/pi-coding-agent@1.9.0
 PI_RUNTIME="$runtime" node integration/verify-context.mjs
@@ -309,6 +308,17 @@ applicable file.
 Every scripted request is checked for its role, tool allowlist, exact candidate
 tree, unchanged scope/acceptance, and the absence of diffs, role transcripts and
 raw check output. It does not call production providers.
+
+## Releases
+
+GitHub Actions runs the unit and Pi integration tests on Linux and Apple Silicon
+macOS for every branch push and pull request. The Linux job builds the npm
+tarball as a workflow artifact.
+
+Push a `vMAJOR.MINOR.PATCH` tag that matches the version in `package.json` to
+release it. The release workflow repeats CI, then publishes its tarball to npm
+using Trusted Publishing. Configure the npm publisher as `juev/pi-review-relay`,
+workflow `release.yml`, with no environment and `npm publish` allowed.
 
 ## License
 

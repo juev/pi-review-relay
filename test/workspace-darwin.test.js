@@ -69,6 +69,20 @@ os.fpathconf = lambda *args: 1
 for leftover, acl, expected in ((errno.EINVAL, 0, 'plain'), (errno.EINVAL, 1, 'special'),
                                 (errno.ENOMEM, 0, 'unknown')):
     assert abi.access(7, info) == expected, (leftover, acl, expected)
+
+def listxattr(fd, buf, size, options):
+    if buf is not None:
+        buf.raw = names
+    return len(names)
+abi.listxattr = listxattr
+abi.provenance = lambda fd: b'fresh'
+leftover, acl = 0, 0
+names = helper['PROVENANCE'] + b'\\0'
+assert abi.access(7, info, (1, b'fresh')) == 'plain'
+assert abi.access(7, info, (1, b'other')) == 'special'
+assert abi.access(7, info, (2, b'fresh')) == 'special'
+names += b'user.extra\\0'
+assert abi.access(7, info, (1, b'fresh')) == 'special'
 `, script), "")
 })
 
@@ -85,7 +99,7 @@ with tempfile.TemporaryDirectory() as tmp:
     link = root / 'link'
     link.symlink_to(real, target_is_directory=True)
     class ABI:
-        def access(self, fd, info):
+        def access(self, fd, info, reference):
             assert os.fstat(fd) == info == file.stat()
             return 'plain'
     assert helper['probe'](ABI(), str(file)) == 'plain'
@@ -104,14 +118,15 @@ test("on macOS arm64, probes dangling symlinks and detects real APFS ACLs and xa
     await mkdir(directory)
     await symlink("missing target", link)
     await writeFile(file, "fixture")
-    expectOutput(python(script, root, directory, link, file), "plain\nplain\nplain\nplain\n")
+    const probe = (...args) => python(script, "--reference", root, ...args)
+    expectOutput(probe(root, directory, link, file), "plain\nplain\nplain\nplain\n")
     const before = await lstat(directory)
     execFileSync("/bin/chmod", ["+a", "everyone allow readattr", directory])
     try {
       const after = await lstat(directory)
       assert.deepEqual([after.mode, after.uid, after.gid], [before.mode, before.uid, before.gid])
       execFileSync("xattr", ["-w", "user.relay-test", "keep", file])
-      expectOutput(python(script, directory, file), "special\nspecial\n")
+      expectOutput(probe(directory, file), "special\nspecial\n")
     } finally {
       execFileSync("/bin/chmod", ["-N", directory])
     }

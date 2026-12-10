@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
@@ -32,7 +32,7 @@ function planBlock(value) {
 }
 
 async function makeRepo(t) {
-  const root = await mkdtemp(path.join(os.tmpdir(), "pi-plan-"))
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "pi-plan-"))
   t.after(async () => await rm(root, { recursive: true, force: true }))
   git(root, "init", "-b", "main")
   git(root, "config", "user.email", "relay@example.com")
@@ -46,7 +46,7 @@ async function makeRepo(t) {
 }
 
 async function makePlainDir(t) {
-  const root = await mkdtemp(path.join(os.tmpdir(), "pi-plan-plain-"))
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "pi-plan-plain-"))
   t.after(async () => await rm(root, { recursive: true, force: true }))
   await writeFile(path.join(root, "app.txt"), "v1\n")
   await writeConfig(root)

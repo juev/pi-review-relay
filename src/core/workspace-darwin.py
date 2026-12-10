@@ -12,6 +12,7 @@ O_SYMLINK = 0x00200000
 PC_EXTENDED_SECURITY = 13
 FILESEC_ACL = 5
 XATTR_SHOWCOMPRESSION = 0x0020
+PROVENANCE = b"com.apple.provenance"
 MNT_LOCAL = 0x00001000
 MNT_UNSUPPORTED = 0x00000001 | 0x00000020 | 0x00200000 | 0x01000000 | 0x40000000
 #                 RDONLY      UNION        IGNORE_OWNERSHIP  NOUSERXATTR SNAPSHOT
@@ -55,6 +56,7 @@ class Darwin:
         self.sec_free = self.bind("filesec_free", None, c.c_void_p)
         self.sec_query = self.bind("filesec_query_property", c.c_int, c.c_void_p, c.c_int, c.POINTER(c.c_int))
         self.listxattr = self.bind("flistxattr", c.c_ssize_t, c.c_int, c.c_void_p, c.c_size_t, c.c_int)
+        self.getxattr = self.bind("fgetxattr", c.c_ssize_t, c.c_int, c.c_char_p, c.c_void_p, c.c_size_t, c.c_uint32, c.c_int)
 
     def bind(self, name, result, *args):
         fn = getattr(self.lib, name)
@@ -69,7 +71,17 @@ class Darwin:
             return None
         return tuple(info.fsid)
 
-    def access(self, fd, info):
+    def provenance(self, fd):
+        value = self.c.create_string_buffer(256)
+        size = self.getxattr(fd, PROVENANCE, value, len(value), 0, 0)
+        if size < 0:
+            error = self.c.get_errno()
+            if error == errno.ENOATTR:
+                return None
+            raise OSError(error, "cannot read APFS provenance")
+        return value.raw[:size] or None
+
+    def access(self, fd, info, reference=None):
         if info.st_flags or info.st_mode & 0o7000:
             return "special"
         if self.mount(fd) is None:
@@ -101,7 +113,18 @@ class Darwin:
         size = self.listxattr(fd, None, 0, XATTR_SHOWCOMPRESSION)
         if size < 0:
             return "special" if c.get_errno() in UNSUPPORTED else "unknown"
-        return "special" if size else "plain"
+        if not size:
+            return "plain"
+        if reference is None or size != len(PROVENANCE) + 1:
+            return "special"
+        names = c.create_string_buffer(size)
+        if self.listxattr(fd, names, size, XATTR_SHOWCOMPRESSION) != size:
+            return "unknown"
+        # macOS recreates the current process's provenance on new inodes. Only
+        # admit a sole provenance attribute matching our fresh scratch directory.
+        if names.raw == PROVENANCE + b"\0" and (info.st_dev, self.provenance(fd)) == reference:
+            return "plain"
+        return "special"
 
 
 def components(path):
@@ -143,12 +166,12 @@ def open_leaf(parent, leaf, kind):
         os.close(fd)
 
 
-def probe(abi, path):
+def probe(abi, path, reference=None):
     try:
         parts = components(path)
         with directory(parts[:-1]) as parent:
             if not parts:
-                return abi.access(parent, os.fstat(parent))
+                return abi.access(parent, os.fstat(parent), reference)
             leaf = parts[-1]
             before = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             kind = stat.S_IFMT(before.st_mode)
@@ -158,7 +181,7 @@ def probe(abi, path):
                 info = os.fstat(fd)
                 if identity(before) != identity(info) or stat.S_IFMT(info.st_mode) != kind:
                     return "unknown"
-                result = abi.access(fd, info)
+                result = abi.access(fd, info, reference)
                 if result == "plain":
                     after = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                     if identity(after) != identity(info) or after.st_ctime_ns != info.st_ctime_ns:
@@ -179,8 +202,18 @@ def load_abi():
 
 def main(args):
     abi = load_abi()
+    reference = None
+    if abi is not None and args[:1] == ["--reference"]:
+        scratch, *args = args[1:]
+        try:
+            with directory(components(scratch)) as fd:
+                value = abi.provenance(fd)
+                if value is not None:
+                    reference = (os.fstat(fd).st_dev, value)
+        except (OSError, ValueError, OverflowError):
+            abi = None
     for path in args:
-        print(probe(abi, path) if abi is not None else "unknown")
+        print(probe(abi, path, reference) if abi is not None else "unknown")
 
 
 if __name__ == "__main__":

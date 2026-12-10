@@ -437,6 +437,25 @@ test("parallel stages compose disjoint edits and reject incompatible overlaps", 
   assert.equal(await read(root, "c.txt"), "dependent\n")
 })
 
+test("the same tree can be composed relative to more than one stage base", async (t) => {
+  const { open } = await fixture(t)
+  const workspace = await open()
+  const draft = await candidate(workspace, (stage) => write(stage, "a.txt", "draft\n"))
+  const reviewed = await candidate(workspace)
+  const changed = await workspace.stage(reviewed)
+  const independent = await workspace.stage(reviewed)
+  await write(independent.root, "b.txt", "parallel\n")
+  const parallel = await independent.tree()
+  await assert.rejects(workspace.integrate(reviewed, [draft, parallel]), { code: "base_mismatch" })
+
+  await write(changed.root, "a.txt", "draft\n")
+  assert.equal(await changed.tree(), draft)
+  const combined = await workspace.integrate(reviewed, [draft, parallel])
+  const stage = await workspace.stage(combined)
+  assert.equal(await read(stage.root, "a.txt"), "draft\n")
+  assert.equal(await read(stage.root, "b.txt"), "parallel\n")
+})
+
 test("file-to-directory transition composes; an incompatible parallel descendant does not", async (t) => {
   const { root, open } = await fixture(t)
   const workspace = await open()
